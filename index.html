@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>실시간 투표 웹앱 (Firebase + Firestore)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Chart.js CDN (실시간 막대 그래프) -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <!-- Firebase SDKs (v10 모듈 번들) -->
+  <script type="module">
+    // ------- Firebase SDK 불러오기 -------
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, serverTimestamp, increment } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+    // ------- ① Firebase 설정 (여기에 본인 프로젝트 설정 붙여넣기) -------
+    //import { initializeApp } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-app.js";
+    // Firebase 콘솔 > 프로젝트 설정 > SDK 설정 및 구성 > 구성 복사
+    const firebaseConfig = {
+      // TODO: Firebase 설정 붙여넣기
+      // apiKey: "....",
+      // authDomain: "....firebaseapp.com",
+      // projectId: "....",
+      // storageBucket: "....appspot.com",
+      // messagingSenderId: "....",
+      // appId: "...."
+        apiKey: "AIzaSyCUDdpQIsEqQNTK7uLDPP4LMJUr-b67IzQ",
+        authDomain: "realtimevote-9c55b.firebaseapp.com",
+        projectId: "realtimevote-9c55b",
+        storageBucket: "realtimevote-9c55b.firebasestorage.app",
+        messagingSenderId: "752543809684",
+    };
+
+    // ------- ② 앱/DB 초기화 -------
+    const app = initializeApp(firebaseConfig);
+    const db  = getFirestore(app);
+
+    // 이 예제는 "polls/current" 라는 문서 하나에 질문/선택지/득표수를 저장합니다.
+    const pollRef = doc(db, "polls", "current");
+
+    // ------- ③ 최초 기본 데이터 세팅 (없으면 1회 생성) -------
+    async function ensurePollExists() {
+      const snap = await getDoc(pollRef);
+      if (!snap.exists()) {
+        // 기본 투표 데이터 (원하면 아래 텍스트만 바꿔도 됩니다)
+        const question = "오늘 점심 뭐 먹을래?";
+        const options  = ["김밥", "라면", "치킨", "샐러드"];
+        const counts   = {}; // { "김밥":0, ... } 형태
+        options.forEach(o => counts[o] = 0);
+
+        await setDoc(pollRef, {
+          question,
+          options,
+          counts,
+          createdAt: serverTimestamp()
+        });
+      }
+    }
+
+    // ------- ④ 투표하기 (로컬 한 번만 허용: localStorage로 중복 클릭 예방) -------
+    async function vote(option) {
+      // ‘current’ 라는 투표에 이미 투표했는지 확인
+      const votedKey = "voted:current";
+      if (localStorage.getItem(votedKey)) {
+        alert("이미 투표했어요. (학습용: 브라우저 기준 1회 제한)");
+        return;
+      }
+      // 카운트 +1 (동시접속 안전하게 increment 사용)
+      await updateDoc(pollRef, {
+        [`counts.${option}`]: increment(1)
+      });
+      localStorage.setItem(votedKey, "yes");
+    }
+
+    // ------- ⑤ 실시간 구독으로 화면/그래프 자동 갱신 -------
+    let chart; // Chart.js 인스턴스
+    function render(options, countsMap) {
+      // 버튼 목록 갱신
+      const btns = document.getElementById("option-buttons");
+      btns.innerHTML = "";
+      options.forEach(o => {
+        const b = document.createElement("button");
+        b.className = "btn";
+        b.textContent = o;
+        b.onclick = () => vote(o);
+        btns.appendChild(b);
+      });
+
+      // 표/그래프 데이터 준비
+      const labels = options;
+      const data   = options.map(o => countsMap[o] ?? 0);
+
+      // 표 텍스트
+      const list = document.getElementById("result-list");
+      list.innerHTML = "";
+      options.forEach((o, i) => {
+        const li = document.createElement("li");
+        li.textContent = `${o} — ${data[i]} 표`;
+        list.appendChild(li);
+      });
+
+      // 차트 그리기/업데이트
+      const ctx = document.getElementById("chart");
+      if (!chart) {
+        chart = new Chart(ctx, {
+          type: "bar",
+          data: {
+            labels,
+            datasets: [{
+              label: "득표수",
+              data,
+            }],
+          },
+          options: {
+            responsive: true,
+            animation: { duration: 300 },
+            scales: { y: { beginAtZero: true, precision: 0 } }
+          }
+        });
+      } else {
+        chart.data.labels = labels;
+        chart.data.datasets[0].data = data;
+        chart.update();
+      }
+    }
+
+    // ------- ⑥ 폼으로 질문/선택지 변경 (교사용 간단 편집) -------
+    async function applyForm(e) {
+      e.preventDefault();
+      const q  = document.getElementById("q").value.trim();
+      const os = document.getElementById("opts").value
+        .split("\n")
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      if (!q || os.length < 2) {
+        alert("질문과 2개 이상의 선택지를 입력하세요.");
+        return;
+      }
+      const counts = {};
+      os.forEach(o => counts[o] = 0);
+
+      // 새로운 투표로 교체
+      await setDoc(pollRef, {
+        question: q,
+        options: os,
+        counts,
+        createdAt: serverTimestamp()
+      });
+
+      // 새 투표 시작 시, 브라우저 중복투표 제한도 초기화(선택)
+      localStorage.removeItem("voted:current");
+    }
+
+    // ------- ⑦ 초기 진입: 데이터 생성 → 실시간 구독 세팅 -------
+    window.addEventListener("DOMContentLoaded", async () => {
+      await ensurePollExists();
+
+      // 실시간 구독
+      onSnapshot(pollRef, (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data();
+        document.getElementById("question").textContent = data.question || "질문 없음";
+        render(data.options || [], data.counts || {});
+      });
+
+      // 폼 연결
+      document.getElementById("edit-form").addEventListener("submit", applyForm);
+      document.getElementById("toggle-edit").addEventListener("click", () => {
+        const box = document.getElementById("edit-box");
+        box.style.display = box.style.display === "none" ? "block" : "none";
+      });
+    });
+  </script>
+
+  <style>
+    :root { --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#9ca3af; --accent:#3b82f6; }
+    body{margin:0;font-family:system-ui, -apple-system, Segoe UI, Roboto, sans-serif;background:var(--bg);color:var(--text);}
+    .wrap{max-width:920px;margin:24px auto;padding:16px;}
+    .card{background:var(--card);border:1px solid #1f2937;border-radius:16px;padding:20px;box-shadow:0 10px 30px rgba(0,0,0,.2);}
+    h1{font-size:22px;margin:0 0 12px}
+    h2{font-size:18px;margin:16px 0 8px}
+    .row{display:flex;gap:16px;flex-wrap:wrap}
+    .btn{padding:10px 14px;border:1px solid #374151;border-radius:12px;background:#0b1220;color:var(--text);cursor:pointer}
+    .btn:hover{background:#0e1729}
+    .muted{color:var(--muted);font-size:14px}
+    ul{padding-left:18px;margin:8px 0}
+    .grid{display:grid;grid-template-columns:1fr;gap:16px}
+    @media (min-width: 860px){ .grid{grid-template-columns: 1.2fr .8fr} }
+    input, textarea{width:100%;background:#0b1220;color:var(--text);border:1px solid #374151;border-radius:12px;padding:10px}
+    label{font-size:14px;color:var(--muted)}
+    .small{font-size:12px;color:#93a1b5}
+    canvas{background:#0b1220;border:1px solid #1f2937;border-radius:12px;padding:8px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>실시간 투표</h1>
+      <p id="question" class="muted">질문 로딩 중…</p>
+
+      <h2>투표하기</h2>
+      <div id="option-buttons" class="row"></div>
+
+      <div class="grid" style="margin-top:14px">
+        <div>
+          <h2>실시간 결과 (표)</h2>
+          <ul id="result-list"></ul>
+        </div>
+        <div>
+          <h2>실시간 결과 (그래프)</h2>
+          <canvas id="chart" height="200"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="align-items:center;justify-content:space-between">
+        <h2 style="margin:0">질문/선택지 편집 (교사용)</h2>
+        <button id="toggle-edit" class="btn">열기/닫기</button>
+      </div>
+      <div id="edit-box" style="display:none;margin-top:12px">
+        <form id="edit-form" class="grid">
+          <div>
+            <label>질문</label>
+            <input id="q" placeholder="예) 오늘 점심 뭐 먹을래?" />
+          </div>
+          <div>
+            <label>선택지 (줄바꿈으로 구분)</label>
+            <textarea id="opts" rows="5" placeholder="김밥
+라면
+치킨
+샐러드"></textarea>
+          </div>
+          <div style="grid-column:1/-1">
+            <button class="btn" type="submit">새 투표 시작</button>
+            <span class="small">※ 새 투표 시작 시 기존 집계는 0으로 초기화됩니다.</span>
+          </div>
+        </form>
+      </div>
+      <p class="small" style="margin-top:8px">학습 포인트: onSnapshot(실시간 리스너), updateDoc+increment(동시성), 한 파일 구조</p>
+    </div>
+  </div>
+</body>
+</html>
